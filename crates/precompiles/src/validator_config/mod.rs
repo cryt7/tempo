@@ -6,6 +6,7 @@ use tempo_precompiles_macros::{Storable, contract};
 
 use crate::{
     error::{Result, TempoPrecompileError},
+    ip_validation::ensure_address_is_ip_port,
     storage::{Handler, Mapping},
 };
 use alloy::primitives::{Address, B256};
@@ -187,6 +188,16 @@ impl ValidatorConfig {
     }
 
     /// Update validator information (and optionally rotate to new address)
+    ///
+    /// # Security Note
+    ///
+    /// The field `validator_address` must never be set to a user-controllable address.
+    ///
+    /// This function allows validators to update their own public key mid-epoch, which could
+    /// cause a chain halt at the next epoch boundary if exploited (the DKG manager panics when
+    /// the original key stored in the boundary header cannot be mapped to the modified registry).
+    /// By setting validator addresses to non-user-controllable addresses in the genesis config,
+    /// only the contract owner (admin) can effectively call this function.
     pub fn update_validator(
         &mut self,
         sender: Address,
@@ -307,19 +318,6 @@ impl ValidatorConfig {
         self.check_owner(sender)?;
         self.next_dkg_ceremony.write(call.epoch)
     }
-}
-
-#[derive(Debug, thiserror::Error)]
-#[error("input was not of the form `<ip>:<port>`")]
-pub struct IpWithPortParseError {
-    #[from]
-    source: std::net::AddrParseError,
-}
-
-pub fn ensure_address_is_ip_port(input: &str) -> core::result::Result<(), IpWithPortParseError> {
-    // Only accept IP addresses (v4 or v6) with port
-    input.parse::<std::net::SocketAddr>()?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -898,6 +896,81 @@ mod tests {
                 validators[0].publicKey, original_public_key,
                 "Original public key should be preserved"
             );
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_validators_array_returns_correct_address() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new(1);
+        let owner = Address::random();
+        let validator1 = Address::random();
+        let validator2 = Address::random();
+        StorageCtx::enter(&mut storage, || {
+            let mut validator_config = ValidatorConfig::new();
+            validator_config.initialize(owner)?;
+
+            let public_key1 = FixedBytes::<32>::from([0x11; 32]);
+            let public_key2 = FixedBytes::<32>::from([0x22; 32]);
+
+            // Add validators
+            validator_config.add_validator(
+                owner,
+                IValidatorConfig::addValidatorCall {
+                    newValidatorAddress: validator1,
+                    publicKey: public_key1,
+                    inboundAddress: "192.168.1.1:8000".to_string(),
+                    active: true,
+                    outboundAddress: "192.168.1.1:9000".to_string(),
+                },
+            )?;
+
+            validator_config.add_validator(
+                owner,
+                IValidatorConfig::addValidatorCall {
+                    newValidatorAddress: validator2,
+                    publicKey: public_key2,
+                    inboundAddress: "192.168.1.2:8000".to_string(),
+                    active: true,
+                    outboundAddress: "192.168.1.2:9000".to_string(),
+                },
+            )?;
+
+            // validators_array should return the actual addresses, not default
+            assert_eq!(validator_config.validators_array(0)?, validator1);
+            assert_eq!(validator_config.validators_array(1)?, validator2);
+
+            // Verify they're not default
+            assert_ne!(validator_config.validators_array(0)?, Address::ZERO);
+            assert_ne!(validator_config.validators_array(1)?, Address::ZERO);
+
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn test_next_dkg_ceremony_returns_correct_value() -> eyre::Result<()> {
+        let mut storage = HashMapStorageProvider::new(1);
+        let owner = Address::random();
+        StorageCtx::enter(&mut storage, || {
+            let mut validator_config = ValidatorConfig::new();
+            validator_config.initialize(owner)?;
+
+            // Default should be 0
+            assert_eq!(validator_config.get_next_full_dkg_ceremony()?, 0);
+
+            // Set to a specific value
+            validator_config.set_next_full_dkg_ceremony(
+                owner,
+                IValidatorConfig::setNextFullDkgCeremonyCall { epoch: 100 },
+            )?;
+
+            // Should return the set value, not 0 or 1
+            let result = validator_config.get_next_full_dkg_ceremony()?;
+            assert_eq!(result, 100);
+            assert_ne!(result, 0);
+            assert_ne!(result, 1);
 
             Ok(())
         })

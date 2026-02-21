@@ -7,11 +7,13 @@ use crate::{
     tt_2d_pool::AA2dPool, validator::TempoTransactionValidator,
 };
 use alloy_consensus::Transaction;
-use alloy_primitives::{Address, B256, TxHash, map::HashMap};
+use alloy_primitives::{
+    Address, B256, TxHash,
+    map::{AddressMap, AddressSet, HashMap},
+};
 use parking_lot::RwLock;
 use reth_chainspec::ChainSpecProvider;
 use reth_eth_wire_types::HandleMempoolData;
-use reth_primitives_traits::Block;
 use reth_provider::{ChangedAccount, StateProviderFactory};
 use reth_transaction_pool::{
     AddedTransactionOutcome, AllPoolTransactions, BestTransactions, BestTransactionsAttributes,
@@ -25,8 +27,9 @@ use reth_transaction_pool::{
     identifier::TransactionId,
 };
 use revm::database::BundleAccount;
-use std::{collections::HashSet, sync::Arc, time::Instant};
+use std::{sync::Arc, time::Instant};
 use tempo_chainspec::{TempoChainSpec, hardfork::TempoHardforks};
+use tempo_primitives::Block;
 
 /// Tempo transaction pool that routes based on nonce_key
 pub struct TempoTransactionPool<Client> {
@@ -138,60 +141,97 @@ where
     ///
     /// This performs a single scan of all pooled transactions and checks for:
     /// 1. **Revoked keychain keys**: AA transactions signed with keys that have been revoked
-    /// 2. **Validator token changes**: Transactions that would fail due to insufficient
+    /// 2. **Spending limit updates**: AA transactions signed with keys whose spending limit
+    ///    changed for a token matching the transaction's fee token
+    /// 3. **Validator token changes**: Transactions that would fail due to insufficient
     ///    liquidity in the new (user_token, validator_token) AMM pool
     ///
-    /// Both checks are combined into one scan to avoid iterating the pool multiple times
+    /// All checks are combined into one scan to avoid iterating the pool multiple times
     /// per block.
     pub fn evict_invalidated_transactions(
         &self,
-        revoked_keys: &[(Address, Address)],
-        validator_token_changes: &[(Address, Address)],
-    ) {
+        updates: &crate::maintain::TempoPoolUpdates,
+    ) -> usize {
+        use reth_storage_api::StateProvider;
         use tempo_precompiles::{
             TIP_FEE_MANAGER_ADDRESS,
             tip_fee_manager::amm::{Pool, PoolKey, compute_amount_out},
+            tip20::slots as tip20_slots,
         };
 
-        if revoked_keys.is_empty() && validator_token_changes.is_empty() {
-            return;
+        if !updates.has_invalidation_events() {
+            return 0;
         }
 
-        let state_provider = if !validator_token_changes.is_empty() {
-            match self.client().latest() {
-                Ok(provider) => Some(provider),
-                Err(_) => return,
-            }
+        // Only fetch state provider if we need to check liquidity, blacklists, or whitelists.
+        // Don't let a provider error skip revoked/spending-limit eviction.
+        let state_provider = if !updates.validator_token_changes.is_empty()
+            || !updates.blacklist_additions.is_empty()
+            || !updates.whitelist_removals.is_empty()
+        {
+            self.client().latest().ok()
         } else {
             None
         };
 
+        // Cache policy lookups per fee token to avoid redundant storage reads
+        let mut policy_cache: AddressMap<u64> = AddressMap::default();
+
+        // Filter validator token changes to only those from active validators.
+        // This prevents DoS via permissionless setValidatorToken: we only process
+        // token changes from validators who have actually produced recent blocks.
+        let amm_cache = self.amm_liquidity_cache();
+        let active_validator_token_changes: Vec<Address> = updates
+            .validator_token_changes
+            .iter()
+            .filter_map(|&(validator, new_token)| {
+                amm_cache
+                    .is_active_validator(&validator)
+                    .then_some(new_token)
+            })
+            .collect();
+
         let mut to_remove = Vec::new();
         let mut revoked_count = 0;
+        let mut spending_limit_count = 0;
         let mut liquidity_count = 0;
+        let mut user_token_count = 0;
+        let mut blacklisted_count = 0;
+        let mut unwhitelisted_count = 0;
 
         let all_txs = self.all_transactions();
         for tx in all_txs.pending.iter().chain(all_txs.queued.iter()) {
-            // Check 1: Revoked keychain keys (only for AA transactions with keychain signatures)
-            if !revoked_keys.is_empty()
-                && let Some(aa_tx) = tx.transaction.inner().as_aa()
-                && let Some(keychain_sig) = aa_tx.signature().as_keychain()
+            // Extract keychain subject once per transaction (if applicable)
+            let keychain_subject = tx.transaction.keychain_subject();
+
+            // Check 1: Revoked keychain keys
+            if !updates.revoked_keys.is_empty()
+                && let Some(ref subject) = keychain_subject
+                && subject.matches_revoked(&updates.revoked_keys)
             {
-                let is_revoked = revoked_keys.iter().any(|&(account, key_id)| {
-                    keychain_sig.user_address == account
-                        && keychain_sig
-                            .key_id(&aa_tx.signature_hash())
-                            .is_ok_and(|tx_key_id| tx_key_id == key_id)
-                });
-                if is_revoked {
-                    to_remove.push(*tx.hash());
-                    revoked_count += 1;
-                    continue;
-                }
+                to_remove.push(*tx.hash());
+                revoked_count += 1;
+                continue;
             }
 
-            // Check 2: Validator token changes (check liquidity for all transactions)
-            if let Some(ref provider) = state_provider {
+            // Check 2: Spending limit updates
+            // Only evict if the transaction's fee token matches the token whose limit changed.
+            if !updates.spending_limit_changes.is_empty()
+                && let Some(ref subject) = keychain_subject
+                && subject.matches_spending_limit_update(&updates.spending_limit_changes)
+            {
+                to_remove.push(*tx.hash());
+                spending_limit_count += 1;
+                continue;
+            }
+
+            // Check 3: Validator token changes (check liquidity for all transactions)
+            // NOTE: Only process changes from validators whose new token is already in use
+            // by actual block producers. This prevents permissionless setValidatorToken calls
+            // from triggering mass eviction.
+            if let Some(ref provider) = state_provider
+                && !active_validator_token_changes.is_empty()
+            {
                 let user_token = tx
                     .transaction
                     .inner()
@@ -204,7 +244,7 @@ where
                     Err(_) => continue,
                 };
 
-                for &(_validator, new_validator_token) in validator_token_changes {
+                for &new_validator_token in &active_validator_token_changes {
                     if user_token == new_validator_token {
                         continue;
                     }
@@ -235,42 +275,126 @@ where
                     }
                 }
             }
+
+            // Check 4: Blacklisted fee payers
+            // Only check AA transactions with a fee token (non-AA transactions don't have
+            // a fee payer that can be blacklisted via TIP403)
+            if !updates.blacklist_additions.is_empty()
+                && let Some(ref provider) = state_provider
+                && let Some(fee_token) = tx.transaction.inner().fee_token()
+            {
+                let fee_payer = tx
+                    .transaction
+                    .inner()
+                    .fee_payer(tx.transaction.sender())
+                    .unwrap_or(tx.transaction.sender());
+
+                // Check if any blacklist addition applies to this transaction
+                for &(blacklist_policy_id, blacklisted_account) in &updates.blacklist_additions {
+                    if fee_payer != blacklisted_account {
+                        continue;
+                    }
+
+                    // Get the token's transfer policy ID from cache or storage
+                    let token_policy = if let Some(&cached) = policy_cache.get(&fee_token) {
+                        Some(cached)
+                    } else {
+                        provider
+                            .storage(fee_token, tip20_slots::TRANSFER_POLICY_ID.into())
+                            .ok()
+                            .flatten()
+                            .map(|packed| {
+                                let policy_id: u64 =
+                                    (packed >> tip20_slots::TRANSFER_POLICY_ID_OFFSET).to();
+                                policy_cache.insert(fee_token, policy_id);
+                                policy_id
+                            })
+                    };
+
+                    // If the token's policy matches the blacklist policy, evict the transaction
+                    if token_policy == Some(blacklist_policy_id) {
+                        to_remove.push(*tx.hash());
+                        blacklisted_count += 1;
+                        break;
+                    }
+                }
+            }
+
+            // Check 5: Un-whitelisted fee payers
+            // When a fee payer is removed from a whitelist, their pending transactions
+            // will fail validation at execution time.
+            if !updates.whitelist_removals.is_empty()
+                && let Some(ref provider) = state_provider
+                && let Some(fee_token) = tx.transaction.inner().fee_token()
+            {
+                let fee_payer = tx
+                    .transaction
+                    .inner()
+                    .fee_payer(tx.transaction.sender())
+                    .unwrap_or(tx.transaction.sender());
+
+                for &(whitelist_policy_id, unwhitelisted_account) in &updates.whitelist_removals {
+                    if fee_payer != unwhitelisted_account {
+                        continue;
+                    }
+
+                    // Get the token's transfer policy ID from cache or storage
+                    let token_policy = if let Some(&cached) = policy_cache.get(&fee_token) {
+                        Some(cached)
+                    } else {
+                        provider
+                            .storage(fee_token, tip20_slots::TRANSFER_POLICY_ID.into())
+                            .ok()
+                            .flatten()
+                            .map(|packed| {
+                                let policy_id: u64 =
+                                    (packed >> tip20_slots::TRANSFER_POLICY_ID_OFFSET).to();
+                                policy_cache.insert(fee_token, policy_id);
+                                policy_id
+                            })
+                    };
+
+                    // If the token's policy matches the whitelist policy, evict the transaction
+                    if token_policy == Some(whitelist_policy_id) {
+                        to_remove.push(*tx.hash());
+                        unwhitelisted_count += 1;
+                        break;
+                    }
+                }
+            }
+
+            // Check 6: User fee token preference changes
+            // When a user changes their fee token preference via setUserToken(), transactions
+            // from that user that don't have an explicit fee_token set may now resolve to a
+            // different token at execution time, causing fee payment failures.
+            // Only evict transactions WITHOUT an explicit fee_token (those that rely on storage).
+            if !updates.user_token_changes.is_empty()
+                && tx.transaction.inner().fee_token().is_none()
+                && updates
+                    .user_token_changes
+                    .contains(&tx.transaction.sender())
+            {
+                to_remove.push(*tx.hash());
+                user_token_count += 1;
+            }
         }
 
-        if !to_remove.is_empty() {
+        let evicted_count = to_remove.len();
+        if evicted_count > 0 {
             tracing::debug!(
                 target: "txpool",
-                total = to_remove.len(),
+                total = evicted_count,
                 revoked_count,
+                spending_limit_count,
                 liquidity_count,
+                user_token_count,
+                blacklisted_count,
+                unwhitelisted_count,
                 "Evicting invalidated transactions"
             );
             self.remove_transactions(to_remove);
         }
-    }
-
-    fn add_validated_transactions(
-        &self,
-        origin: TransactionOrigin,
-        transactions: Vec<TransactionValidationOutcome<TempoPooledTransaction>>,
-    ) -> Vec<PoolResult<AddedTransactionOutcome>> {
-        if transactions.iter().any(|outcome| {
-            outcome
-                .as_valid_transaction()
-                .map(|tx| tx.transaction().is_aa_2d())
-                .unwrap_or(false)
-        }) {
-            // mixed or 2d only
-            let mut results = Vec::with_capacity(transactions.len());
-            for tx in transactions {
-                results.push(self.add_validated_transaction(origin, tx));
-            }
-            return results;
-        }
-
-        self.protocol_pool
-            .inner()
-            .add_transactions(origin, transactions)
+        evicted_count
     }
 
     fn add_validated_transaction(
@@ -445,13 +569,53 @@ where
         if transactions.is_empty() {
             return Vec::new();
         }
-        let validated = self
-            .protocol_pool
+
+        // Fully delegate to protocol pool for non-2D transactions
+        if !transactions.iter().any(|tx| tx.is_aa_2d()) {
+            return self
+                .protocol_pool
+                .add_transactions(origin, transactions)
+                .await;
+        }
+
+        self.protocol_pool
             .validator()
             .validate_transactions_with_origin(origin, transactions)
-            .await;
+            .await
+            .into_iter()
+            .map(|outcome| self.add_validated_transaction(origin, outcome))
+            .collect()
+    }
 
-        self.add_validated_transactions(origin, validated)
+    async fn add_transactions_with_origins(
+        &self,
+        transactions: Vec<(TransactionOrigin, Self::Transaction)>,
+    ) -> Vec<PoolResult<AddedTransactionOutcome>> {
+        if transactions.is_empty() {
+            return Vec::new();
+        }
+
+        // Fully delegate to protocol pool for non-2D transactions
+        if !transactions.iter().any(|(_, tx)| tx.is_aa_2d()) {
+            return self
+                .protocol_pool
+                .add_transactions_with_origins(transactions)
+                .await;
+        }
+
+        let origins = transactions
+            .iter()
+            .map(|(origin, _)| *origin)
+            .collect::<Vec<_>>();
+
+        self.protocol_pool
+            .validator()
+            .validate_transactions(transactions)
+            .await
+            .into_iter()
+            .zip(origins)
+            .map(|(outcome, origin)| self.add_validated_transaction(origin, outcome))
+            .collect()
     }
 
     fn transaction_event_listener(&self, tx_hash: B256) -> Option<TransactionEvents> {
@@ -694,8 +858,20 @@ where
         txs
     }
 
+    fn prune_transactions(
+        &self,
+        hashes: Vec<TxHash>,
+    ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
+        let mut txs = self.aa_2d_pool.write().remove_transactions(hashes.iter());
+        txs.extend(self.protocol_pool.prune_transactions(hashes));
+        txs
+    }
+
     fn retain_unknown<A: HandleMempoolData>(&self, announcement: &mut A) {
         self.protocol_pool.retain_unknown(announcement);
+        if announcement.is_empty() {
+            return;
+        }
         let aa_pool = self.aa_2d_pool.read();
         announcement.retain_by_hash(|tx| !aa_pool.contains(tx))
     }
@@ -735,11 +911,18 @@ where
 
     fn get_pending_transactions_with_predicate(
         &self,
-        predicate: impl FnMut(&ValidPoolTransaction<Self::Transaction>) -> bool,
+        mut predicate: impl FnMut(&ValidPoolTransaction<Self::Transaction>) -> bool,
     ) -> Vec<Arc<ValidPoolTransaction<Self::Transaction>>> {
-        // TODO: support 2d pool
-        self.protocol_pool
-            .get_pending_transactions_with_predicate(predicate)
+        let mut txs = self
+            .protocol_pool
+            .get_pending_transactions_with_predicate(&mut predicate);
+        txs.extend(
+            self.aa_2d_pool
+                .read()
+                .pending_transactions()
+                .filter(|tx| predicate(tx)),
+        );
+        txs
     }
 
     fn get_pending_transactions_by_sender(
@@ -823,7 +1006,7 @@ where
         txs
     }
 
-    fn unique_senders(&self) -> HashSet<Address> {
+    fn unique_senders(&self) -> AddressSet {
         let mut senders = self.protocol_pool.unique_senders();
         senders.extend(self.aa_2d_pool.read().senders_iter().copied());
         senders
@@ -900,14 +1083,13 @@ impl<Client> TransactionPoolExt for TempoTransactionPool<Client>
 where
     Client: StateProviderFactory + ChainSpecProvider<ChainSpec = TempoChainSpec> + 'static,
 {
+    type Block = Block;
+
     fn set_block_info(&self, info: BlockInfo) {
         self.protocol_pool.set_block_info(info)
     }
 
-    fn on_canonical_state_change<B>(&self, update: CanonicalStateUpdate<'_, B>)
-    where
-        B: Block,
-    {
+    fn on_canonical_state_change(&self, update: CanonicalStateUpdate<'_, Self::Block>) {
         self.protocol_pool.on_canonical_state_change(update)
     }
 

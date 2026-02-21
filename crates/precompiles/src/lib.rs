@@ -7,6 +7,8 @@ pub use error::{IntoPrecompileResult, Result};
 
 pub mod storage;
 
+pub(crate) mod ip_validation;
+
 pub mod account_keychain;
 pub mod nonce;
 pub mod stablecoin_dex;
@@ -15,6 +17,7 @@ pub mod tip20_factory;
 pub mod tip403_registry;
 pub mod tip_fee_manager;
 pub mod validator_config;
+pub mod validator_config_v2;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_util;
@@ -29,6 +32,7 @@ use crate::{
     tip20_factory::TIP20Factory,
     tip403_registry::TIP403Registry,
     validator_config::ValidatorConfig,
+    validator_config_v2::ValidatorConfigV2,
 };
 use tempo_chainspec::hardfork::TempoHardfork;
 
@@ -48,7 +52,7 @@ use revm::{
 pub use tempo_contracts::precompiles::{
     ACCOUNT_KEYCHAIN_ADDRESS, DEFAULT_FEE_TOKEN, NONCE_PRECOMPILE_ADDRESS, PATH_USD_ADDRESS,
     STABLECOIN_DEX_ADDRESS, TIP_FEE_MANAGER_ADDRESS, TIP20_FACTORY_ADDRESS,
-    TIP403_REGISTRY_ADDRESS, VALIDATOR_CONFIG_ADDRESS,
+    TIP403_REGISTRY_ADDRESS, VALIDATOR_CONFIG_ADDRESS, VALIDATOR_CONFIG_V2_ADDRESS,
 };
 
 // Re-export storage layout helpers for read-only contexts (e.g., pool validation)
@@ -90,6 +94,8 @@ pub fn extend_tempo_precompiles(precompiles: &mut PrecompilesMap, cfg: &CfgEnv<T
             Some(ValidatorConfigPrecompile::create(&cfg))
         } else if *address == ACCOUNT_KEYCHAIN_ADDRESS {
             Some(AccountKeychainPrecompile::create(&cfg))
+        } else if *address == VALIDATOR_CONFIG_V2_ADDRESS {
+            Some(ValidatorConfigV2Precompile::create(&cfg))
         } else {
             None
         }
@@ -181,6 +187,15 @@ pub struct ValidatorConfigPrecompile;
 impl ValidatorConfigPrecompile {
     pub fn create(cfg: &CfgEnv<TempoHardfork>) -> DynPrecompile {
         tempo_precompile!("ValidatorConfig", cfg, |input| { ValidatorConfig::new() })
+    }
+}
+
+pub struct ValidatorConfigV2Precompile;
+impl ValidatorConfigV2Precompile {
+    pub fn create(cfg: &CfgEnv<TempoHardfork>) -> DynPrecompile {
+        tempo_precompile!("ValidatorConfigV2", cfg, |input| {
+            ValidatorConfigV2::new()
+        })
     }
 }
 
@@ -491,6 +506,102 @@ mod tests {
                 Err(PrecompileError::Other(msg)) if msg.contains("missing function selector")
             ),
             "T0: expected PrecompileError for invalid calldata, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn test_input_cost_returns_non_zero_for_input() {
+        // Empty input should cost 0
+        assert_eq!(input_cost(0), 0);
+
+        // 1 byte should cost INPUT_PER_WORD_COST (rounds up to 1 word)
+        assert_eq!(input_cost(1), INPUT_PER_WORD_COST);
+
+        // 32 bytes (1 word) should cost INPUT_PER_WORD_COST
+        assert_eq!(input_cost(32), INPUT_PER_WORD_COST);
+
+        // 33 bytes (2 words) should cost 2 * INPUT_PER_WORD_COST
+        assert_eq!(input_cost(33), INPUT_PER_WORD_COST * 2);
+    }
+
+    #[test]
+    fn test_extend_tempo_precompiles_registers_precompiles() {
+        use revm::handler::EthPrecompiles;
+
+        let cfg = CfgEnv::<TempoHardfork>::default();
+        let mut precompiles = PrecompilesMap::from_static(EthPrecompiles::default().precompiles);
+
+        extend_tempo_precompiles(&mut precompiles, &cfg);
+
+        // TIP20Factory should be registered
+        let factory_precompile = precompiles.get(&TIP20_FACTORY_ADDRESS);
+        assert!(
+            factory_precompile.is_some(),
+            "TIP20Factory should be registered"
+        );
+
+        // TIP403Registry should be registered
+        let registry_precompile = precompiles.get(&TIP403_REGISTRY_ADDRESS);
+        assert!(
+            registry_precompile.is_some(),
+            "TIP403Registry should be registered"
+        );
+
+        // TipFeeManager should be registered
+        let fee_manager_precompile = precompiles.get(&TIP_FEE_MANAGER_ADDRESS);
+        assert!(
+            fee_manager_precompile.is_some(),
+            "TipFeeManager should be registered"
+        );
+
+        // StablecoinDEX should be registered
+        let dex_precompile = precompiles.get(&STABLECOIN_DEX_ADDRESS);
+        assert!(
+            dex_precompile.is_some(),
+            "StablecoinDEX should be registered"
+        );
+
+        // NonceManager should be registered
+        let nonce_precompile = precompiles.get(&NONCE_PRECOMPILE_ADDRESS);
+        assert!(
+            nonce_precompile.is_some(),
+            "NonceManager should be registered"
+        );
+
+        // ValidatorConfig should be registered
+        let validator_precompile = precompiles.get(&VALIDATOR_CONFIG_ADDRESS);
+        assert!(
+            validator_precompile.is_some(),
+            "ValidatorConfig should be registered"
+        );
+
+        // ValidatorConfigV2 should be registered
+        let validator_v2_precompile = precompiles.get(&VALIDATOR_CONFIG_V2_ADDRESS);
+        assert!(
+            validator_v2_precompile.is_some(),
+            "ValidatorConfigV2 should be registered"
+        );
+
+        // AccountKeychain should be registered
+        let keychain_precompile = precompiles.get(&ACCOUNT_KEYCHAIN_ADDRESS);
+        assert!(
+            keychain_precompile.is_some(),
+            "AccountKeychain should be registered"
+        );
+
+        // TIP20 tokens with prefix should be registered
+        let tip20_precompile = precompiles.get(&PATH_USD_ADDRESS);
+        assert!(
+            tip20_precompile.is_some(),
+            "TIP20 tokens should be registered"
+        );
+
+        // Random address without TIP20 prefix should NOT be registered
+        let random_address = Address::random();
+        let random_precompile = precompiles.get(&random_address);
+        assert!(
+            random_precompile.is_none(),
+            "Random address should not be a precompile"
         );
     }
 }

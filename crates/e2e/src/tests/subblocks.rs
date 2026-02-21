@@ -78,7 +78,7 @@ fn subblocks_are_included() {
                 ConsensusEngineEvent::CanonicalBlockAdded(block, _) => block,
             };
 
-            let receipts = &block.execution_outcome().receipts()[0];
+            let receipts = &block.execution_outcome().receipts;
 
             // Assert that block only contains our subblock transactions and the system transactions
             assert_eq!(
@@ -107,8 +107,9 @@ fn subblocks_are_included() {
             if !expected_transactions.is_empty() {
                 let fee_token_storage = &block
                     .execution_outcome()
-                    .state()
-                    .account(&DEFAULT_FEE_TOKEN)
+                    .state
+                    .state
+                    .get(&DEFAULT_FEE_TOKEN)
                     .unwrap()
                     .storage;
 
@@ -184,7 +185,7 @@ fn subblocks_are_included_with_failing_txs() {
                 ConsensusEngineEvent::InvalidBlock(_) => unreachable!("unexpected invalid block"),
                 ConsensusEngineEvent::CanonicalBlockAdded(block, _) => block,
             };
-            let receipts = &block.execution_outcome().receipts()[0];
+            let receipts = &block.execution_outcome().receipts;
 
             // Assert that block only contains our subblock transactions and system transactions
             assert_eq!(
@@ -258,8 +259,9 @@ fn subblocks_are_included_with_failing_txs() {
 
                 let slot = block
                     .execution_outcome()
-                    .state()
-                    .account(&NONCE_PRECOMPILE_ADDRESS)
+                    .state
+                    .state
+                    .get(&NONCE_PRECOMPILE_ADDRESS)
                     .unwrap()
                     .storage
                     .get(&nonce_slot)
@@ -275,8 +277,9 @@ fn subblocks_are_included_with_failing_txs() {
             for (fee_recipient, expected_fee) in expected_fees {
                 let fee_token_storage = &block
                     .execution_outcome()
-                    .state()
-                    .account(&DEFAULT_FEE_TOKEN)
+                    .state
+                    .state
+                    .get(&DEFAULT_FEE_TOKEN)
                     .unwrap()
                     .storage;
 
@@ -301,7 +304,7 @@ fn subblocks_are_included_with_failing_txs() {
             for node in nodes.iter() {
                 for _ in 0..5 {
                     // Randomly submit some of the transactions from a new signer that doesn't have any funds
-                    if rand::random::<bool>() {
+                    if rand_08::random::<bool>() {
                         let tx =
                             submit_subblock_tx_from(node, &PrivateKeySigner::random(), 1_000_000)
                                 .await;
@@ -403,7 +406,7 @@ async fn submit_subblock_tx_from<TClock: commonware_runtime::Clock>(
     wallet: &PrivateKeySigner,
     gas_limit: u64,
 ) -> TxHash {
-    let mut nonce_bytes = rand::random::<[u8; 32]>();
+    let mut nonce_bytes = rand_08::random::<[u8; 32]>();
     nonce_bytes[0] = TEMPO_SUBBLOCK_NONCE_KEY_PREFIX;
     nonce_bytes[1..16].copy_from_slice(&node.public_key().as_ref()[..15]);
 

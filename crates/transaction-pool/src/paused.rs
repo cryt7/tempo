@@ -5,7 +5,7 @@
 //! When the token is unpaused, transactions are moved back to the main pool
 //! and re-validated.
 
-use crate::transaction::TempoPooledTransaction;
+use crate::{RevokedKeys, SpendingLimitUpdates, transaction::TempoPooledTransaction};
 use alloy_primitives::{Address, TxHash, map::HashMap};
 use reth_transaction_pool::ValidPoolTransaction;
 use std::{sync::Arc, time::Instant};
@@ -13,6 +13,13 @@ use std::{sync::Arc, time::Instant};
 /// Duration after which paused transactions are expired and removed.
 /// If a token isn't unpaused within this time, we clear all pending transactions.
 pub const PAUSED_TX_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30 * 60); // 30 minutes
+
+/// Global cap on the total number of paused transactions across all tokens.
+///
+/// Without this cap, an attacker could repeatedly fill the main pool, trigger a pause, and shift
+/// transactions into the paused pool indefinitely. This bounds memory usage regardless of how many
+/// tokens are paused or how frequently pause events occur.
+pub const PAUSED_POOL_GLOBAL_CAP: usize = 10_000;
 
 /// Entry in the paused pool.
 #[derive(Debug, Clone)]
@@ -63,10 +70,34 @@ impl PausedFeeTokenPool {
     ///
     /// Takes the full batch at once since all transactions for a token
     /// are paused together. The pause timestamp is recorded at insertion time.
-    pub fn insert_batch(&mut self, fee_token: Address, entries: Vec<PausedEntry>) {
+    ///
+    /// Enforces [`PAUSED_POOL_GLOBAL_CAP`]: if adding the batch would exceed the cap,
+    /// the oldest-paused tokens are evicted first to make room. If the batch itself
+    /// exceeds the cap, it is truncated.
+    ///
+    /// Returns the number of existing entries that were evicted to make room.
+    pub fn insert_batch(&mut self, fee_token: Address, entries: Vec<PausedEntry>) -> usize {
         if entries.is_empty() {
-            return;
+            return 0;
         }
+
+        let current = self.len();
+        let incoming = entries.len();
+        let available = PAUSED_POOL_GLOBAL_CAP.saturating_sub(current);
+        let mut evicted = 0;
+
+        if incoming > available {
+            let need = incoming - available;
+            evicted = self.evict_oldest(need);
+        }
+
+        let remaining_capacity = PAUSED_POOL_GLOBAL_CAP.saturating_sub(self.len());
+        let to_insert = if incoming > remaining_capacity {
+            entries.into_iter().take(remaining_capacity).collect()
+        } else {
+            entries
+        };
+
         self.by_token
             .entry(fee_token)
             .or_insert_with(|| PausedTokenMeta {
@@ -74,7 +105,32 @@ impl PausedFeeTokenPool {
                 entries: Vec::new(),
             })
             .entries
-            .extend(entries);
+            .extend(to_insert);
+
+        evicted
+    }
+
+    /// Evicts at least `need` entries from the oldest-paused tokens.
+    ///
+    /// Returns the total number of entries evicted.
+    fn evict_oldest(&mut self, need: usize) -> usize {
+        let mut tokens_by_age: Vec<_> = self
+            .by_token
+            .iter()
+            .map(|(addr, meta)| (*addr, meta.paused_at))
+            .collect();
+        tokens_by_age.sort_unstable_by_key(|(_, paused_at)| *paused_at);
+
+        let mut evicted = 0;
+        for (token, _) in tokens_by_age {
+            if evicted >= need {
+                break;
+            }
+            if let Some(meta) = self.by_token.remove(&token) {
+                evicted += meta.entries.len();
+            }
+        }
+        evicted
     }
 
     /// Drains all transactions for a given fee token.
@@ -135,11 +191,17 @@ impl PausedFeeTokenPool {
         count
     }
 
-    /// Removes transactions with revoked keychain keys from the paused pool.
+    /// Removes transactions matching invalidation criteria from the paused pool.
     ///
+    /// This handles both revoked keys and spending limit updates in a single pass.
+    /// Uses account-keyed indexes for O(1) account lookup per transaction.
     /// Returns the number of transactions removed.
-    pub fn evict_by_revoked_keys(&mut self, revoked_keys: &[(Address, Address)]) -> usize {
-        if revoked_keys.is_empty() {
+    pub fn evict_invalidated(
+        &mut self,
+        revoked_keys: &RevokedKeys,
+        spending_limit_updates: &SpendingLimitUpdates,
+    ) -> usize {
+        if revoked_keys.is_empty() && spending_limit_updates.is_empty() {
             return 0;
         }
 
@@ -147,17 +209,11 @@ impl PausedFeeTokenPool {
         for meta in self.by_token.values_mut() {
             let before = meta.entries.len();
             meta.entries.retain(|entry| {
-                let Some(aa_tx) = entry.tx.transaction.inner().as_aa() else {
+                let Some(subject) = entry.tx.transaction.keychain_subject() else {
                     return true;
                 };
-                let Some(keychain_sig) = aa_tx.signature().as_keychain() else {
-                    return true;
-                };
-                let Ok(key_id) = keychain_sig.key_id(&aa_tx.signature_hash()) else {
-                    return true;
-                };
-                let account = keychain_sig.user_address;
-                !revoked_keys.contains(&(account, key_id))
+                !subject.matches_revoked(revoked_keys)
+                    && !subject.matches_spending_limit_update(spending_limit_updates)
             });
             count += before - meta.entries.len();
         }
@@ -232,6 +288,51 @@ mod tests {
         let evicted = pool.evict_expired(150);
         assert_eq!(evicted, 1);
         assert_eq!(pool.len(), 2);
+    }
+
+    #[test]
+    fn test_global_cap_evicts_oldest() {
+        let mut pool = PausedFeeTokenPool::new();
+
+        let token_a = Address::random();
+        let token_b = Address::random();
+
+        let make_entries = |n: usize| -> Vec<PausedEntry> {
+            (0..n)
+                .map(|_| PausedEntry {
+                    tx: create_valid_tx(Address::random()),
+                    valid_before: None,
+                })
+                .collect()
+        };
+
+        // Fill to cap
+        let evicted = pool.insert_batch(token_a, make_entries(PAUSED_POOL_GLOBAL_CAP));
+        assert_eq!(evicted, 0);
+        assert_eq!(pool.len(), PAUSED_POOL_GLOBAL_CAP);
+
+        // Inserting more should evict token_a (oldest) to make room
+        let evicted = pool.insert_batch(token_b, make_entries(100));
+        assert!(evicted > 0);
+        assert!(pool.len() <= PAUSED_POOL_GLOBAL_CAP);
+        assert_eq!(pool.count_for_token(&token_b), 100);
+    }
+
+    #[test]
+    fn test_global_cap_truncates_oversized_batch() {
+        let mut pool = PausedFeeTokenPool::new();
+        let token = Address::random();
+
+        let entries: Vec<_> = (0..PAUSED_POOL_GLOBAL_CAP + 500)
+            .map(|_| PausedEntry {
+                tx: create_valid_tx(Address::random()),
+                valid_before: None,
+            })
+            .collect();
+
+        let evicted = pool.insert_batch(token, entries);
+        assert_eq!(evicted, 0);
+        assert_eq!(pool.len(), PAUSED_POOL_GLOBAL_CAP);
     }
 
     #[test]

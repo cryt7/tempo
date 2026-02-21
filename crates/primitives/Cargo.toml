@@ -33,7 +33,7 @@ alloy-network = { workspace = true, optional = true }
 # Utils
 arbitrary = { workspace = true, features = ["derive"], optional = true }
 derive_more.workspace = true
-modular-bitfield = { version = "0.11.2", optional = true }
+modular-bitfield = { version = "0.13.1", optional = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 
@@ -48,10 +48,14 @@ reth-codecs.workspace = true
 proptest.workspace = true
 proptest-arbitrary-interop.workspace = true
 alloy-consensus = { workspace = true, features = ["arbitrary"] }
-alloy-primitives = { workspace = true, features = ["arbitrary", "getrandom", "rand"] }
+alloy-primitives = { workspace = true, features = [
+	"arbitrary",
+	"getrandom",
+	"rand",
+] }
 alloy-signer.workspace = true
 alloy-signer-local.workspace = true
-rand = "0.9"
+rand.workspace = true
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [features]
